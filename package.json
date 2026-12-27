@@ -50,7 +50,7 @@
     "@types/got": "^9.6.12",
     "@types/node": "^20.11.30",
     "copyfiles": "^2.4.1",
-    "n8n-core": "3.5.5",
+    "n8n-core": "3.7.4",
     "n8n-workflow": "3.5.3",
     "nock": "^14.0.17",
     "typescript": "^5.4.2"
