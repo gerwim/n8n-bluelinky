@@ -17,17 +17,17 @@ For a published release, enable Community Nodes in n8n and install this package:
 - Or with npm in your n8n deployment:
   - npm install n8n-nodes-bluelinky
 
-To test the EU fixes after the prerelease is published, run `npm install --save-exact n8n-nodes-bluelinky@1.2.1-alpha.1` in `~/.n8n/nodes` as the n8n user. In queue mode, use the same version on the main instance and every worker, then restart them. Select **Get Vehicle Status** to check that **Refresh EU Vehicle Status** is available and off by default.
+To pin this release, run `npm install --save-exact n8n-nodes-bluelinky@1.2.1` in `~/.n8n/nodes` as the n8n user.
 
 For an unpublished build, use the tarball from `npm pack` in the [development steps](#development). Copy the tarball to the self-hosted n8n environment, then run the following as the n8n user with the actual path to the file:
 
 ```sh
 mkdir -p ~/.n8n/nodes
 cd ~/.n8n/nodes
-npm install /path/to/n8n-nodes-bluelinky-1.2.1-alpha.1.tgz
+npm install /path/to/n8n-nodes-bluelinky-1.2.1.tgz
 ```
 
-Restart n8n and install the same package on any workers. The tarball includes the BlueLinky fork. Keep the n8n data directory and encryption key persistent across restarts.
+The tarball includes the BlueLinky fork. In queue mode, install the same version on the main instance and every worker. **Restart n8n and all workers after upgrading.** A running worker can keep using the previous version even after the files on disk have changed. Keep the n8n data directory and encryption key persistent across restarts.
 
 ## Credentials
 
