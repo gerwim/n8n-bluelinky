@@ -24,27 +24,39 @@
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "files": [
-    "dist"
+    "dist",
+    "vendor/bluelinky"
   ],
   "scripts": {
+    "prebuild": "node scripts/bundle-bluelinky.cjs",
     "build": "tsc -p tsconfig.json && npm run copy:assets",
     "watch": "tsc -w -p tsconfig.json",
     "prepare": "npm run build",
     "copy:assets": "copyfiles -u 1 \"src/**/*.{svg,png,jpg,jpeg,ico}\" dist",
-    "debug": "npm run build && node dist/scripts/debug-bluelinky.js"
-
+    "debug": "npm run build && node dist/scripts/debug-bluelinky.js",
+    "test": "npm run build && node --test test/*.test.cjs"
   },
   "dependencies": {
-    "bluelinky": "git+https://github.com/gerwim/bluelinky"
+    "base64-js": "^1.5.1",
+    "got": "^9.6.0",
+    "tough-cookie": "^4.0.0",
+    "undici": "^6.10.2",
+    "winston": "^3.3.3"
+  },
+  "peerDependencies": {
+    "n8n-workflow": "*"
   },
   "devDependencies": {
+    "@types/got": "^9.6.12",
     "@types/node": "^20.11.30",
     "copyfiles": "^2.4.1",
-    "n8n-core": "^1.36.2",
-    "n8n-workflow": "^1.55.0",
+    "n8n-core": "3.5.5",
+    "n8n-workflow": "3.5.3",
+    "nock": "^14.0.17",
     "typescript": "^5.4.2"
   },
   "n8n": {
+    "n8nNodesApiVersion": 1,
     "nodes": [
       "dist/Nodes/BlueLinky/BlueLinky.node.js"
     ],

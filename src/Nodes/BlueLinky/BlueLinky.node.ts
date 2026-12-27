@@ -1,13 +1,14 @@
 import {
+	IDataObject,
 	IExecuteFunctions,
 	INodeExecutionData,
 	INodeType,
 	INodeTypeDescription,
+	NodeConnectionTypes,
 	NodeOperationError,
 } from 'n8n-workflow';
 
-import {BlueLinky as BlueLinkyPackage} from 'bluelinky';
-import {EULanguages} from "bluelinky/dist/constants/europe";
+import { initClient, type BlueLinkyClient } from './client';
 
 type StartOptions = {
 	airCtrl?: boolean;
@@ -16,48 +17,62 @@ type StartOptions = {
 	igniOnDuration?: number;
 };
 
-type BlueLinkyClient = InstanceType<typeof BlueLinkyPackage>;
-
-async function initClient(this: IExecuteFunctions): Promise<BlueLinkyClient> {
-	const credentials = await this.getCredentials('blueLinkyApi');
-
-	if (!credentials) {
-		throw new NodeOperationError(this.getNode(), 'Missing BlueLinky credentials');
+function startOptions(options: StartOptions, region: string | undefined) {
+	const celsius = options.heatingTemp ?? 22;
+	const maximum = region === 'EU' ? 30 : 32;
+	if (!Number.isFinite(celsius) || celsius < 16 || celsius > maximum || !Number.isInteger(2 * celsius)) {
+		throw new Error(`Choose a temperature from 16 to ${maximum} °C in half-degree steps.`);
 	}
-
-	const client = new BlueLinkyPackage({
-		username: credentials.username as string,
-		password: credentials.password as string,
-		region: credentials.region as "US" | "CA" | "EU" | "CN" | "AU",
-		language: (credentials.language || 'en') as EULanguages,
-		pin: (credentials.pin || undefined) as string | undefined,
-		brand: credentials.brand as 'hyundai' | 'kia',
-	});
-
-	await client.login();
-
-	return client;
+	const duration = options.igniOnDuration ?? 10;
+	if (!Number.isInteger(duration) || duration < 1 || duration > 30) {
+		throw new Error('Choose a duration from 1 to 30 whole minutes.');
+	}
+	// Workflows store °C. The US API accepts only whole degrees Fahrenheit.
+	const fahrenheit = region === 'US';
+	return {
+		hvac: options.airCtrl ?? true,
+		defrost: options.defrost ?? false,
+		temperature: fahrenheit ? Math.round((celsius * 9) / 5 + 32) : celsius,
+		duration,
+		heatedFeatures: 0,
+		unit: fahrenheit ? 'F' : 'C',
+	} as const;
 }
 
-async function resolveVehicle(client: BlueLinkyClient, vin?: string, index?: number): Promise<any> {
-	const vehicles = await client.getVehicles();
-	if (!vehicles || vehicles.length === 0) {
+function resolveVehicle(client: BlueLinkyClient, vin: string, index: number) {
+	const vehicles = client.cachedVehicles;
+	if (!vehicles.length) {
 		throw new Error('No vehicles found for this BlueLinky account.');
 	}
 
 	if (vin) {
-		const match = vehicles.find((v: any) => v.vin === vin || v.vehicleConfig?.vin === vin);
-		if (!match) {
-			throw new Error(`Vehicle with VIN ${vin} not found.`);
-		}
+		const match = client.getVehicle(vin);
+		if (!match) throw new Error('Vehicle not found.');
 		return match;
 	}
 
-	const i = typeof index === 'number' ? index : 0;
-	if (i < 0 || i >= vehicles.length) {
-		throw new Error(`Vehicle index ${i} is out of bounds (found ${vehicles.length} vehicles).`);
+	if (!Number.isInteger(index) || index < 0 || index >= vehicles.length) {
+		throw new Error(`Vehicle index ${index} is out of bounds (found ${vehicles.length} vehicles).`);
 	}
-	return vehicles[i];
+	return vehicles[index];
+}
+
+function isDataObject(value: unknown): value is IDataObject {
+	return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function commandResult(value: unknown): IDataObject {
+	if (typeof value === 'string') return { message: value };
+	// EU climate commands return a receipt. Keep the tracking fields and leave
+	// any echoed request data or service diagnostics out of execution history.
+	const receipt: IDataObject = {};
+	if (isDataObject(value)) {
+		for (const key of ['retCode', 'resCode', 'msgId']) {
+			const field = value[key];
+			if (typeof field === 'string' || typeof field === 'number') receipt[key] = field;
+		}
+	}
+	return Object.keys(receipt).length ? receipt : { success: true };
 }
 
 export class BlueLinky implements INodeType {
@@ -71,8 +86,8 @@ export class BlueLinky implements INodeType {
 		defaults: {
 			name: 'BlueLinky',
 		},
-		inputs: ['main'],
-		outputs: ['main'],
+		inputs: [NodeConnectionTypes.Main],
+		outputs: [NodeConnectionTypes.Main],
 		credentials: [
 			{
 				name: 'blueLinkyApi',
@@ -92,7 +107,11 @@ export class BlueLinky implements INodeType {
 					{ name: 'Get Odometer', value: 'getOdometer', description: 'Fetch current vehicle odometer' },
 					{ name: 'Lock', value: 'lock', description: 'Lock the vehicle' },
 					{ name: 'Unlock', value: 'unlock', description: 'Unlock the vehicle' },
-					{ name: 'Start Engine/Climate', value: 'startEngine', description: 'Start engine or climate with options' },
+					{
+						name: 'Start Engine/Climate',
+						value: 'startEngine',
+						description: 'Start engine or climate with options',
+					},
 					{ name: 'Stop Engine/Climate', value: 'stopEngine', description: 'Stop engine or climate' },
 				],
 				default: 'listVehicles',
@@ -108,7 +127,15 @@ export class BlueLinky implements INodeType {
 				description: 'If empty, vehicle index will be used',
 				displayOptions: {
 					show: {
-						operation: ['getStatus', 'getLocation', 'getOdometer', 'lock', 'unlock', 'startEngine', 'stopEngine'],
+						operation: [
+							'getStatus',
+							'getLocation',
+							'getOdometer',
+							'lock',
+							'unlock',
+							'startEngine',
+							'stopEngine',
+						],
 					},
 				},
 			},
@@ -121,7 +148,15 @@ export class BlueLinky implements INodeType {
 				description: 'Index of the vehicle to use when VIN is not provided',
 				displayOptions: {
 					show: {
-						operation: ['getStatus', 'getLocation', 'getOdometer', 'lock', 'unlock', 'startEngine', 'stopEngine'],
+						operation: [
+							'getStatus',
+							'getLocation',
+							'getOdometer',
+							'lock',
+							'unlock',
+							'startEngine',
+							'stopEngine',
+						],
 					},
 				},
 			},
@@ -151,9 +186,9 @@ export class BlueLinky implements INodeType {
 						displayName: 'Heating Temperature (°C)',
 						name: 'heatingTemp',
 						type: 'number',
-						typeOptions: { minValue: 16, maxValue: 32 },
+						typeOptions: { minValue: 16, maxValue: 32, numberPrecision: 1 },
 						default: 22,
-						description: 'Target temperature for climate start (if supported)',
+						description: 'Target temperature in half-degree steps, up to 30 °C in Europe',
 					},
 					{
 						displayName: 'Duration (minutes)',
@@ -174,78 +209,64 @@ export class BlueLinky implements INodeType {
 	};
 
 	async execute(this: IExecuteFunctions): Promise<INodeExecutionData[][]> {
-		const returnData: INodeExecutionData[] = [];
-
 		const operation = this.getNodeParameter('operation', 0) as string;
 
-		const client: BlueLinkyClient = await initClient.call(this);
-
 		try {
+			const client = await initClient(this);
 			if (operation === 'listVehicles') {
-				const vehicles = await client.getVehicles();
-				const data = vehicles.map((v) => ({
+				const data = client.cachedVehicles.map((v) => ({
 					vin: v.vin() ?? v.vehicleConfig?.vin,
 					id: v.id() ?? null,
 					nickname: v.nickname() ?? v.name() ?? null,
 				}));
-				returnData.push(...data.map((d: any) => ({ json: d })));
-			} else if (operation === 'getStatus') {
-				const vin = this.getNodeParameter('vin', 0, '') as string;
-				const index = this.getNodeParameter('vehicleIndex', 0, 0) as number;
-				const vehicle = await resolveVehicle(client, vin || undefined, index);
-				// Many setups support a status method with parsed/refresh flags
-				const status = await vehicle.status?.({ parsed: true, refresh: true })
-					?? await vehicle.fullStatus?.({ parsed: true, refresh: true });
-				returnData.push({ json: status ?? { message: 'No status returned' } });
-			} else if (operation === 'getLocation') {
-				const vin = this.getNodeParameter('vin', 0, '') as string;
-				const index = this.getNodeParameter('vehicleIndex', 0, 0) as number;
-				const vehicle = await resolveVehicle(client, vin || undefined, index);
-				const location = await vehicle.location?.();
-				returnData.push({ json: location ?? { message: 'No location returned' } });
-			} else if (operation === 'getOdometer') {
-				const vin = this.getNodeParameter('vin', 0, '') as string;
-				const index = this.getNodeParameter('vehicleIndex', 0, 0) as number;
-				const vehicle = await resolveVehicle(client, vin || undefined, index);
-
-				let odo = await vehicle.odometer();
-
-				returnData.push({ json: odo ?? { message: 'No odometer returned' } });
-			} else if (operation === 'lock') {
-				const vin = this.getNodeParameter('vin', 0, '') as string;
-				const index = this.getNodeParameter('vehicleIndex', 0, 0) as number;
-				const vehicle = await resolveVehicle(client, vin || undefined, index);
-				const res = await vehicle.lock();
-				returnData.push({ json: res ?? { success: true } });
-			} else if (operation === 'unlock') {
-				const vin = this.getNodeParameter('vin', 0, '') as string;
-				const index = this.getNodeParameter('vehicleIndex', 0, 0) as number;
-				const vehicle = await resolveVehicle(client, vin || undefined, index);
-				const res = await vehicle.unlock();
-				returnData.push({ json: res ?? { success: true } });
-			} else if (operation === 'startEngine') {
-				const vin = this.getNodeParameter('vin', 0, '') as string;
-				const index = this.getNodeParameter('vehicleIndex', 0, 0) as number;
-				const startOptions = this.getNodeParameter('startOptions', 0, {}) as StartOptions;
-				const vehicle = await resolveVehicle(client, vin || undefined, index);
-				const res = await vehicle.start(startOptions);
-				returnData.push({ json: res ?? { success: true } });
-			} else if (operation === 'stopEngine') {
-				const vin = this.getNodeParameter('vin', 0, '') as string;
-				const index = this.getNodeParameter('vehicleIndex', 0, 0) as number;
-				const vehicle = await resolveVehicle(client, vin || undefined, index);
-				const res = await vehicle.stop();
-				returnData.push({ json: res ?? { success: true } });
-			} else {
-				throw new NodeOperationError(this.getNode(), `Unknown operation: ${operation}`);
+				return [data.map((json) => ({ json }))];
 			}
+
+			const vin = this.getNodeParameter('vin', 0, '') as string;
+			const index = this.getNodeParameter('vehicleIndex', 0, 0) as number;
+			const vehicle = resolveVehicle(client, vin, index);
+			let json: IDataObject;
+			switch (operation) {
+				case 'getStatus': {
+					const options = { parsed: true, refresh: true };
+					const status = (await vehicle.status(options)) ?? (await vehicle.fullStatus(options));
+					json = isDataObject(status) ? status : { message: 'No status returned' };
+					break;
+				}
+				case 'getLocation': {
+					const location = await vehicle.location();
+					json = location ? { ...location } : { message: 'No location returned' };
+					break;
+				}
+				case 'getOdometer': {
+					const odometer = await vehicle.odometer();
+					json = odometer ? { ...odometer } : { message: 'No odometer returned' };
+					break;
+				}
+				case 'lock':
+				case 'unlock':
+					json = commandResult(await vehicle[operation]());
+					break;
+				case 'startEngine': {
+					const options = this.getNodeParameter('startOptions', 0, {}) as StartOptions;
+					json = commandResult(await vehicle.start(startOptions(options, vehicle.userConfig.region)));
+					break;
+				}
+				case 'stopEngine':
+					json = commandResult(await vehicle.stop());
+					break;
+				default:
+					throw new NodeOperationError(this.getNode(), `Unknown operation: ${operation}`);
+			}
+			return [[{ json }]];
 		} catch (error) {
 			if (error instanceof NodeOperationError) {
 				throw error;
 			}
-			throw new NodeOperationError(this.getNode(), (error as Error).message);
+			throw new NodeOperationError(
+				this.getNode(),
+				error instanceof Error ? error.message : 'BlueLinky request failed.',
+			);
 		}
-
-		return [returnData];
 	}
 }
