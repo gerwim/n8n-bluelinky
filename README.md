@@ -63,10 +63,12 @@ The node exposes the following operations:
 - List Vehicles — returns VIN and basic info
 - Get Vehicle Status — returns parsed status, requesting a refresh where supported
 - Get Location — returns current coordinates if available
-- Get Odometer — returns the recorded distance
+- Get Odometer — returns the last recorded distance. In Europe, `value` is the reading and `unit` is the distance unit (`1` for kilometres). If the service omits the reading, the node returns `No odometer returned`.
 - Lock / Unlock — remote door lock/unlock
 - Start Engine/Climate — Air Control, Defrost, Temperature and Duration where supported. Enter temperatures in °C, in half-degree steps (16–30 in Europe, 16–32 in Canada and the US). The node converts US settings to °F.
 - Stop Engine/Climate — stops a previous start command
+
+**List Vehicles** and **Get Odometer** make separate requests. If the list works but the odometer returns HTTP 403, the service denied access to cached vehicle status. Check that the selected vehicle shows a recent reading in the official app. The EU odometer request uses the existing session without sending your PIN or requesting a live refresh.
 
 A successful EU command response confirms that the service accepted the request. Check the vehicle status to confirm the change. Text replies appear under `message`; EU climate receipts include `retCode`, `resCode` and `msgId` when available. For EU vehicles the node selects the door and climate endpoints from the reported protocol and sends each command once.
 

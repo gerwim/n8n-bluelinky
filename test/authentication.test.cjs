@@ -46,6 +46,7 @@ function endpoints(brand) {
 }
 const { api, identity, cci } = endpoints(owner.brand);
 const listPath = '/api/v1/spa/vehicles';
+const cachedStatusPath = `${listPath}/v1/ccs2/carstatus/latest`;
 const pinPath = '/api/v1/user/pin?token=';
 const { publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
 
@@ -233,8 +234,9 @@ test('stores a renewable session and reuses it across separate node executions',
 	profile(1);
 	nock(api)
 		.matchHeader('authorization', 'Bearer vehicle-1')
-		.get('/api/v2/spa/vehicles/v1/status/latest')
-		.reply(200, { resMsg: { vehicleStatusInfo: { odometer: { value: 42, unit: 1 } } } });
+		.matchHeader('ccuccs2protocolsupport', '0')
+		.get(cachedStatusPath)
+		.reply(200, { resMsg: { state: { Vehicle: { Drivetrain: { Odometer: 42 } } } } });
 	assert.deepEqual(await restarted.run('getOdometer', { vin: 'testvin' }), [
 		[{ json: { value: 42, unit: 1 } }],
 	]);
@@ -431,18 +433,73 @@ test('reads CCS2 status and location without a PIN or temporary control token', 
 	assert.equal(db.writes, 1);
 });
 
-test('reads the standard odometer with account authorization and rejects failed service results', async () => {
+test('reads cached EU mileage once with the reported protocol and no PIN', async () => {
 	const db = await connected();
 	const saved = db.encrypted;
+	for (const [flag, value] of [[0, 52521.5], [1, 0]]) {
+		list(1, 200, [{ ...vehicle, ccuCCS2ProtocolSupport: flag }]);
+		profile(1);
+		nock(api)
+			.matchHeader('authorization', 'Bearer vehicle-1')
+			.matchHeader('ccsp-device-id', 'vehicle-device')
+			.matchHeader('ccuccs2protocolsupport', String(flag))
+			.get(cachedStatusPath)
+			.reply(200, {
+				retCode: 'S',
+				resCode: '0000',
+				resMsg: { state: { Vehicle: { Drivetrain: { Odometer: value }, Location: 'private' } } },
+			});
+		assert.deepEqual(await db.run('getOdometer'), [[{ json: { value, unit: 1 } }]]);
+	}
+	assert.equal(db.encrypted, saved);
+});
+
+test('preserves the reported unit when the EU service returns a structured odometer', async () => {
+	const db = await connected();
 	list(1);
 	profile(1);
-	nock(api)
-		.matchHeader('authorization', 'Bearer vehicle-1')
-		.matchHeader('ccuccs2protocolsupport', '0')
-		.get('/api/v2/spa/vehicles/v1/status/latest')
-		.reply(200, { retCode: 'S', resMsg: { vehicleStatusInfo: { odometer: { value: 124, unit: 1 } } } });
-	assert.deepEqual(await db.run('getOdometer'), [[{ json: { value: 124, unit: 1 } }]]);
+	nock(api).get(cachedStatusPath).reply(200, {
+		resMsg: { vehicleStatusInfo: { odometer: { value: 124, unit: 2, extra: 'private' } } },
+	});
+	assert.deepEqual(await db.run('getOdometer'), [[{ json: { value: 124, unit: 2 } }]]);
+});
 
+test('reports an unavailable odometer when the vehicle omits its reading', async () => {
+	const db = await connected();
+	list(1);
+	profile(1);
+	nock(api).get(cachedStatusPath).reply(200, { resMsg: { state: { Vehicle: { Drivetrain: {} } } } });
+	assert.deepEqual(await db.run('getOdometer'), [[{ json: { message: 'No odometer returned' } }]]);
+});
+
+test('a refused odometer read does not trigger a retry, PIN check or new login', async () => {
+	const db = await connected();
+	const saved = db.encrypted;
+	for (const status of [403, 200]) {
+		list(1);
+		profile(1);
+		nock(api)
+			.get(cachedStatusPath)
+			.reply(status, {
+				retCode: 'F',
+				message: 'secret diagnostics',
+				resMsg: { state: { Vehicle: { Drivetrain: { Odometer: 123 } } } },
+			});
+		await assert.rejects(db.run('getOdometer'), (error) => {
+			assert.match(error.message, status === 403 ? /odometer failed \(HTTP 403\)/ : /odometer failed\.$/);
+			assert.doesNotMatch(
+				error.message + JSON.stringify(error),
+				/secret diagnostics|vehicle-1|TESTVIN|https:/,
+			);
+			return true;
+		});
+	}
+	assert.equal(db.encrypted, saved);
+});
+
+test('rejects failed service results for discovery and location', async () => {
+	const db = await connected();
+	const saved = db.encrypted;
 	nock(api)
 		.get(listPath)
 		.reply(200, { retCode: 'F', resMsg: { vehicles: [] } });
