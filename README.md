@@ -22,7 +22,7 @@ For an unpublished build, use the tarball from `npm pack` in the [development st
 ```sh
 mkdir -p ~/.n8n/nodes
 cd ~/.n8n/nodes
-npm install /path/to/n8n-nodes-bluelinky-1.1.0.tgz
+npm install /path/to/n8n-nodes-bluelinky-1.2.0.tgz
 ```
 
 Restart n8n and install the same package on any workers. The tarball includes the BlueLinky fork. Keep the n8n data directory and encryption key persistent across restarts.
