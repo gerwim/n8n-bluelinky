@@ -38,7 +38,7 @@
   },
   "dependencies": {
     "base64-js": "^1.5.1",
-    "got": "^9.6.0",
+    "got": "^11.8.5",
     "tough-cookie": "^4.0.0",
     "undici": "^6.10.2",
     "winston": "^3.3.3"
