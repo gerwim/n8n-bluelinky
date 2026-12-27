@@ -38,7 +38,9 @@ Create or edit a **BlueLinky API** credential and select the account's region an
 3. Enter the four-digit **PIN** for vehicle commands, including any leading zero. This is separate from your account password and any one-time verification code.
 4. Save the credential and run **List Vehicles** to confirm account access. This reads the vehicle list without sending the PIN. BlueLinky verifies the PIN when a protected command needs a temporary control token.
 
-If sign-in requires verification or updated terms, complete those steps in the official app first. If the service rate-limits sign-in or rejects a PIN, check the app before retrying. Avoid automatic retries on vehicle commands. After correcting a vehicle PIN, save the updated credential; the existing account session can still be reused.
+If sign-in ends without an authorization code, check your email address and re-enter your account password in **Password or Refresh Token**. If the same login works in the app, create a new **BlueLinky API** credential and run **List Vehicles** with it. Keep the original credential until you've verified the new one. A missing code alone does not mean you have pending terms.
+
+If the account service explicitly requests consent or interactive sign-in, check the official app for prompts. If the service rate-limits sign-in or rejects a PIN, check the app before retrying. Avoid automatic retries on vehicle commands. After correcting a vehicle PIN, save the updated credential; the existing account session can still be reused.
 
 ### Existing EU refresh tokens
 

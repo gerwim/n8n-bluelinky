@@ -532,6 +532,82 @@ test('aborts a rejected password without a second password submission or data le
 	assert.equal(db.writes, 0);
 });
 
+function expectMissingCode(error) {
+	assert.match(error.message, /without an authorization code.*account password.*new credential/i);
+	assert.doesNotMatch(error.message, /consent|terms|verification|rejected/i);
+	assert.doesNotMatch(
+		error.message + JSON.stringify(error),
+		/secret-|owner@example|account password!|refresh-1|vehicle-1|https:/i,
+	);
+	return true;
+}
+
+test('a terminal EU authorization page does not imply pending terms', async () => {
+	const db = store(owner);
+	for (const status of [200, 302]) {
+		register();
+		signIn({ status, location: '' });
+		await assert.rejects(db.run(), expectMissingCode);
+	}
+	for (const path of ['/web/v1/user/authorize', '/web/v1/user/authorization', '/consent']) {
+		register();
+		signIn({ location: `${api}${path}?state=secret-redirect` });
+		nock(api).get(path).query(true).reply(200, '<html>Welcome, secret-body</html>', {
+			'Content-Type': 'text/html',
+			'Set-Cookie': 'session=secret-cookie; Secure',
+		});
+		await assert.rejects(db.run(), expectMissingCode);
+	}
+	assert.equal(db.writes, 0);
+});
+
+test('an unfinished sign-in after a rejected refresh preserves the saved credential', async () => {
+	const db = await connected();
+	const saved = db.encrypted;
+	list(1, 401);
+	nock(cci).post('/auth/v2/token-refresh', tokens(1)).reply(401, { error: 'invalid_grant' });
+	signIn({ location: `${api}/web/v1/user/authorize` });
+	nock(api).get('/web/v1/user/authorize').reply(200, '<form><input type="password"></form>');
+	await assert.rejects(db.run(), expectMissingCode);
+	assert.equal(db.encrypted, saved);
+});
+
+test('only explicit OAuth errors prompt for consent or interactive sign-in', async () => {
+	const db = store(owner);
+	for (const [location, expected] of [
+		['/callback?error=consent_required&error_description=secret-description', /requested consent/i],
+		['/callback#error=interaction_required&code=secret-code', /interactive sign-in/i],
+		['/callback?error=login_required', /interactive sign-in/i],
+		['/callback#error=account_selection_required', /interactive sign-in/i],
+		['/callback?error=access_denied&error_description=consent_required', /sign-in was rejected/i],
+		['/callback?error=temporarily_unavailable', /authentication failed.*try again later/i],
+		[
+			'/callback#error=secret-unknown&error_description=consent_required',
+			/authentication failed.*try again later/i,
+		],
+	]) {
+		register();
+		signIn({ location: '/continue' });
+		nock(identity).get('/continue').reply(302, '', { location });
+		await assert.rejects(db.run(), (error) => {
+			assert.match(error.message, expected);
+			assert.doesNotMatch(error.message + JSON.stringify(error), /secret-|consent_required|https:/);
+			return true;
+		});
+	}
+	assert.equal(db.writes, 0);
+});
+
+test('stops an EU redirect loop without assuming consent or resubmitting the password', async () => {
+	const db = store(owner);
+	register();
+	const location = `${api}/web/v1/user/authorize`;
+	signIn({ location });
+	nock(api).get('/web/v1/user/authorize').times(8).reply(302, '', { location });
+	await assert.rejects(db.run(), expectMissingCode);
+	assert.equal(db.writes, 0);
+});
+
 test('only follows account redirects on the selected brand’s HTTPS origins', async () => {
 	const db = store(owner);
 	for (const location of [
