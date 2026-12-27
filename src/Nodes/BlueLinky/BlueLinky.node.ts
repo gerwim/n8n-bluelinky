@@ -33,7 +33,9 @@ function startOptions(options: StartOptions, region: string | undefined) {
 		hvac: options.airCtrl ?? true,
 		defrost: options.defrost ?? false,
 		temperature: fahrenheit ? Math.round((celsius * 9) / 5 + 32) : celsius,
-		duration,
+		// In Europe an omitted duration lets the library use the car's default
+		// on models that cannot accept a custom value.
+		duration: region === 'EU' ? options.igniOnDuration : duration,
 		heatedFeatures: 0,
 		unit: fahrenheit ? 'F' : 'C',
 	} as const;
@@ -62,7 +64,7 @@ function isDataObject(value: unknown): value is IDataObject {
 }
 
 function commandResult(value: unknown): IDataObject {
-	if (typeof value === 'string') return { message: value };
+	if (typeof value === 'string' && value.trim()) return { message: value };
 	// EU climate commands return a receipt. Keep the tracking fields and leave
 	// any echoed request data or service diagnostics out of execution history.
 	const receipt: IDataObject = {};
@@ -72,7 +74,10 @@ function commandResult(value: unknown): IDataObject {
 			if (typeof field === 'string' || typeof field === 'number') receipt[key] = field;
 		}
 	}
-	return Object.keys(receipt).length ? receipt : { success: true };
+	if (receipt.msgId === undefined) {
+		throw new Error('Command outcome unknown. Check the vehicle before retrying.');
+	}
+	return receipt;
 }
 
 export class BlueLinky implements INodeType {
@@ -102,7 +107,7 @@ export class BlueLinky implements INodeType {
 				noDataExpression: true,
 				options: [
 					{ name: 'List Vehicles', value: 'listVehicles', description: 'Get a list of vehicles' },
-					{ name: 'Get Vehicle Status', value: 'getStatus', description: 'Fetch current vehicle status' },
+					{ name: 'Get Vehicle Status', value: 'getStatus', description: 'Fetch the latest vehicle status' },
 					{ name: 'Get Location', value: 'getLocation', description: 'Fetch current vehicle location' },
 					{ name: 'Get Odometer', value: 'getOdometer', description: 'Fetch current vehicle odometer' },
 					{ name: 'Lock', value: 'lock', description: 'Lock the vehicle' },
@@ -161,6 +166,16 @@ export class BlueLinky implements INodeType {
 				},
 			},
 
+			{
+				displayName: 'Refresh EU Vehicle Status',
+				name: 'refresh',
+				type: 'boolean',
+				default: false,
+				description:
+					'Whether to wake an EU vehicle before reading status. This can take 25 seconds. Leave off for the last recorded status. Other regions keep their usual refresh behavior.',
+				displayOptions: { show: { operation: ['getStatus'] } },
+			},
+
 			// Start options
 			{
 				displayName: 'Start Options',
@@ -174,7 +189,8 @@ export class BlueLinky implements INodeType {
 						name: 'airCtrl',
 						type: 'boolean',
 						default: true,
-						description: 'Enable climate control',
+						description:
+							'Whether to enable climate control. EU vehicles require this setting for a climate start.',
 					},
 					{
 						displayName: 'Defrost',
@@ -196,7 +212,8 @@ export class BlueLinky implements INodeType {
 						type: 'number',
 						typeOptions: { minValue: 1, maxValue: 30 },
 						default: 10,
-						description: 'How long to run the engine/climate',
+						description:
+							'How long to run the engine/climate. Omit this option if the EU vehicle uses a fixed duration.',
 					},
 				],
 				displayOptions: {
@@ -228,8 +245,11 @@ export class BlueLinky implements INodeType {
 			let json: IDataObject;
 			switch (operation) {
 				case 'getStatus': {
-					const options = { parsed: true, refresh: true };
-					const status = (await vehicle.status(options)) ?? (await vehicle.fullStatus(options));
+					const eu = vehicle.userConfig.region === 'EU';
+					const refresh = eu ? this.getNodeParameter('refresh', 0, false) === true : true;
+					const options = { parsed: true, refresh };
+					let status = await vehicle.status(options);
+					if (status == null && !eu) status = await vehicle.fullStatus(options);
 					json = isDataObject(status) ? status : { message: 'No status returned' };
 					break;
 				}

@@ -199,11 +199,12 @@ function list(index, status = 200, vehicles = [vehicle]) {
 		.reply(status, status === 200 ? { resMsg: { vehicles } } : { message: 'secret diagnostics' });
 }
 
-function profile(index) {
-	nock(api)
-		.matchHeader('authorization', `Bearer vehicle-${index}`)
+function profile(index, flag, option) {
+	const request = nock(api).matchHeader('authorization', `Bearer vehicle-${index}`);
+	if (flag !== undefined) request.matchHeader('ccuccs2protocolsupport', String(flag));
+	request
 		.get(`${listPath}/v1/profile`)
-		.reply(200, { resMsg: { vinInfo: [{ basic: { vin: 'TESTVIN', modelYear: '2025' } }] } });
+		.reply(200, { resMsg: { vinInfo: [{ basic: { vin: 'TESTVIN', modelYear: '2025' }, option }] } });
 }
 
 async function connected() {
@@ -292,8 +293,8 @@ test('rotates on expiry and HTTP 401, preserving the replacement even when the P
 	nock(api)
 		.matchHeader('authorization', 'Bearer control-secret')
 		.post('/api/v2/spa/vehicles/v1/control/door', { action: 'close', deviceId: 'vehicle-device' })
-		.reply(200, {});
-	assert.deepEqual(await db.run('lock'), [[{ json: { message: 'Lock successful' } }]]);
+		.reply(200, { retCode: 'S', msgId: 'confirmation' });
+	assert.deepEqual(await db.run('lock'), [[{ json: { message: 'Lock request accepted' } }]]);
 	assert.equal(db.writes, 3);
 	assert.doesNotMatch(db.data.euSession, /control-secret|controlToken/);
 });
@@ -327,7 +328,7 @@ test('shares the first login, releases a failed login and never caches control r
 	assert.doesNotMatch(db.data.euSession, /controlToken|"pin"/);
 });
 
-test('uses the PIN for EU climate control and never replays a rejected vehicle command', async () => {
+test('keeps PIN protection when discovery omits the protocol and never replays a rejected command', async () => {
 	const db = await connected();
 	list(1);
 	profile(1);
@@ -342,7 +343,7 @@ test('uses the PIN for EU climate control and never replays a rejected vehicle c
 			hvacType: 0,
 			tempCode: '11H',
 			unit: 'C',
-			options: { defrost: true, heating1: 0 },
+			options: { defrost: true, heating1: 0, igniOnDuration: 10 },
 		})
 		.reply(401, { message: 'secret diagnostics temporary-control' });
 	await assert.rejects(
@@ -362,7 +363,7 @@ test('uses the selected vehicle protocol and verifies the PIN for each new comma
 	const ccs2 = { ...vehicle, ccuCCS2ProtocolSupport: 1 };
 	const command = (endpoint, payload, response = { retCode: 'S', msgId: 'confirmation' }) => {
 		list(1, 200, [ccs2]);
-		profile(1);
+		profile(1, 1);
 		nock(api)
 			.matchHeader('authorization', 'Bearer vehicle-1')
 			.put(pinPath, { deviceId: 'vehicle-device', pin: owner.pin })
@@ -375,7 +376,7 @@ test('uses the selected vehicle protocol and verifies the PIN for each new comma
 			.reply(200, response);
 	};
 	command('door', { command: 'open' });
-	assert.deepEqual(await db.run('unlock'), [[{ json: { message: 'Unlock successful' } }]]);
+	assert.deepEqual(await db.run('unlock'), [[{ json: { message: 'Unlock request accepted' } }]]);
 	command('temperature', {
 		command: 'start',
 		ignitionDuration: 5,
@@ -404,7 +405,7 @@ test('uses the selected vehicle protocol and verifies the PIN for each new comma
 	command('door', { command: 'close' }, { retCode: 'F', resMsg: 'secret diagnostics' });
 	await assert.rejects(db.run('lock'), /EuropeVehicle.lock failed\.$/);
 	command('temperature', { command: 'stop' }, JSON.stringify('secret diagnostics command-token'));
-	await assert.rejects(db.run('stopEngine'), /EuropeVehicle.stop failed\.$/);
+	await assert.rejects(db.run('stopEngine'), /EuropeVehicle.stop failed: command outcome unknown/);
 	assert.equal(db.writes, 1);
 	assert.doesNotMatch(db.data.euSession, /command-token/);
 });
@@ -419,7 +420,7 @@ test('reads CCS2 status and location without a PIN or temporary control token', 
 			.matchHeader('authorization', 'Bearer vehicle-1')
 			.matchHeader('ccuccs2protocolsupport', '1')
 			.matchHeader('accept-language', 'nl')
-			.get(`/api/v2/spa/vehicles/v1/${path}`)
+			.get(`${listPath}/v1/${path}`)
 			.reply(200, { resMsg });
 	}
 	read('ccs2/carstatus/latest', {
@@ -427,10 +428,217 @@ test('reads CCS2 status and location without a PIN or temporary control token', 
 	});
 	const status = await db.run('getStatus');
 	assert.equal(status[0][0].json.engine.batteryChargeHV, 72);
+	assert.equal(status[0][0].json.chassis.locked, null);
 	read('location', { gpsDetail: { coord: { lat: 51, lon: 5 } } });
 	const location = await db.run('getLocation');
 	assert.equal(location[0][0].json.latitude, 51);
 	assert.equal(db.writes, 1);
+});
+
+test('selects v1 for explicitly legacy controls with the vehicle access token and duration', async () => {
+	const db = await connected();
+	const saved = db.encrypted;
+	for (const [op, endpoint, payload] of [
+		['lock', 'door', { action: 'close', deviceId: 'vehicle-device' }],
+		['unlock', 'door', { action: 'open', deviceId: 'vehicle-device' }],
+		[
+			'startEngine',
+			'temperature',
+			{
+				action: 'start',
+				hvacType: 0,
+				tempCode: '10H',
+				unit: 'C',
+				options: { defrost: false, heating1: 0, igniOnDuration: 6 },
+			},
+		],
+		[
+			'stopEngine',
+			'temperature',
+			{
+				action: 'stop',
+				hvacType: 0,
+				tempCode: '10H',
+				unit: 'C',
+				options: { defrost: true, heating1: 1 },
+			},
+		],
+	]) {
+		list(1, 200, [{ ...vehicle, ccuCCS2ProtocolSupport: 0 }]);
+		profile(1, 0);
+		nock(api, { badheaders: ['authorizationccsp'] })
+			.matchHeader('authorization', 'Bearer vehicle-1')
+			.matchHeader('ccuccs2protocolsupport', '0')
+			.post(`${listPath}/v1/control/${endpoint}`, payload)
+			.reply(200, { retCode: 'S', resCode: '0000', msgId: 'accepted', resMsg: { pin: owner.pin } });
+		const result = await db.run(op, { startOptions: { igniOnDuration: 6 } });
+		const output = result[0][0].json;
+		if (endpoint === 'door') assert.match(output.message, /request accepted/);
+		else assert.deepEqual(output, { retCode: 'S', resCode: '0000', msgId: 'accepted' });
+	}
+	assert.equal(db.encrypted, saved);
+});
+
+for (const flag of [0, 1]) {
+	test(`never confirms or replays an unacknowledged or denied EU command (protocol ${flag})`, async () => {
+		const db = await connected();
+		const saved = db.encrypted;
+		const prefix = flag ? '/api/v2/spa/vehicles/v1/ccs2' : `${listPath}/v1`;
+		for (const op of ['lock', 'unlock', 'startEngine', 'stopEngine']) {
+			for (const status of [200, 204, 403]) {
+				list(1, 200, [{ ...vehicle, ccuCCS2ProtocolSupport: flag }]);
+				profile(1, flag);
+				if (flag) {
+					nock(api)
+						.put(pinPath, { deviceId: 'vehicle-device', pin: owner.pin })
+						.reply(200, { controlToken: 'temporary-control', expiresTime: 300 });
+				}
+				nock(api)
+					.matchHeader('authorization', flag ? 'Bearer temporary-control' : 'Bearer vehicle-1')
+					.matchHeader('ccuccs2protocolsupport', String(flag))
+					.post(`${prefix}/control/${op.endsWith('Engine') ? 'temperature' : 'door'}`)
+					.reply(status, status === 204 ? '' : status === 200 ? {} : { message: 'private diagnostics' });
+				await assert.rejects(db.run(op), (error) => {
+					if (status !== 403) assert.match(error.message, /outcome.*unknown/i);
+					if (status !== 200) assert.ok(error.message.includes(`HTTP ${status}`));
+					assert.doesNotMatch(
+						error.message + JSON.stringify(error),
+						/private diagnostics|temporary-control|vehicle-1|0123|TESTVIN|https:/,
+					);
+					return true;
+				});
+			}
+		}
+		assert.equal(db.encrypted, saved);
+	});
+
+	test(`reads the EU snapshot by default and preserves 403s without a second read (protocol ${flag})`, async () => {
+		const db = await connected();
+		const saved = db.encrypted;
+		const read = (status, resMsg) => {
+			list(1, 200, [{ ...vehicle, ccuCCS2ProtocolSupport: flag }]);
+			profile(1, flag);
+			nock(api)
+				.matchHeader('authorization', 'Bearer vehicle-1')
+				.matchHeader('ccuccs2protocolsupport', String(flag))
+				.get(cachedStatusPath)
+				.reply(status, { resMsg });
+			return db.run('getStatus');
+		};
+		const data = await read(200, {
+			state: {
+				Vehicle: {
+					Cabin: {
+						Door: { Row1: { Driver: { Lock: 0 }, Passenger: { Lock: 0 } }, Row2: { Left: { Lock: 0 } } },
+					},
+					Green: { ChargingInformation: { Charging: { State: 1 } } },
+				},
+			},
+		});
+		assert.equal(data[0][0].json.chassis.locked, null);
+		assert.equal(data[0][0].json.engine.charging, true);
+		assert.deepEqual(await read(200, { state: {} }), [[{ json: { message: 'No status returned' } }]]);
+		await assert.rejects(read(403, 'private diagnostics'), /EuropeVehicle.status failed \(HTTP 403\)/);
+		assert.equal(db.encrypted, saved);
+	});
+
+	test(`refuses unsupported EU climate settings before authorizing a command (protocol ${flag})`, async () => {
+		const db = await connected();
+		for (const [startOptions, option, error] of [
+			[{ airCtrl: false }, {}, /Air Control/],
+			[{ igniOnDuration: 5 }, { clmtCtrlOption: '0' }, /duration/i],
+		]) {
+			list(1, 200, [{ ...vehicle, ccuCCS2ProtocolSupport: flag }]);
+			profile(1, flag, option);
+			await assert.rejects(db.run('startEngine', { startOptions }), error);
+		}
+	});
+
+	test(`omits the default duration on fixed-duration models (protocol ${flag})`, async () => {
+		const db = await connected();
+		list(1, 200, [{ ...vehicle, ccuCCS2ProtocolSupport: flag }]);
+		profile(1, flag, { clmtCtrlOption: 0 });
+		if (flag) {
+			nock(api)
+				.put(pinPath, { deviceId: 'vehicle-device', pin: owner.pin })
+				.reply(200, { controlToken: 'temporary-control', expiresTime: 300 });
+		}
+		const prefix = flag ? '/api/v2/spa/vehicles/v1/ccs2' : `${listPath}/v1`;
+		nock(api)
+			.matchHeader('authorization', flag ? 'Bearer temporary-control' : 'Bearer vehicle-1')
+			.post(`${prefix}/control/temperature`, (body) =>
+				flag ? !('ignitionDuration' in body) : !('igniOnDuration' in body.options),
+			)
+			.reply(200, { retCode: 'S', msgId: 'fixed' });
+		assert.deepEqual(await db.run('startEngine'), [[{ json: { retCode: 'S', msgId: 'fixed' } }]]);
+	});
+}
+
+test('uses the selected VIN and its own protocol on a mixed EU account', async () => {
+	const db = await connected();
+	const saved = db.encrypted;
+	const discover = () => {
+		list(1, 200, [
+			{ ...vehicle, ccuCCS2ProtocolSupport: '0' },
+			{ ...vehicle, vehicleId: 'v2', ccuCCS2ProtocolSupport: '1' },
+		]);
+		profile(1, 0);
+		nock(api)
+			.matchHeader('ccuccs2protocolsupport', '1')
+			.get(`${listPath}/v2/profile`)
+			.reply(200, { resMsg: { vinInfo: [{ basic: { vin: 'SECONDVIN', modelYear: '2025' } }] } });
+	};
+	discover();
+	nock(api)
+		.put(pinPath, { deviceId: 'vehicle-device', pin: owner.pin })
+		.reply(200, { controlToken: 'temporary-control', expiresTime: 300 });
+	nock(api)
+		.matchHeader('authorization', 'Bearer temporary-control')
+		.matchHeader('ccuccs2protocolsupport', '1')
+		.post('/api/v2/spa/vehicles/v2/ccs2/control/door', { command: 'close' })
+		.reply(200, { retCode: 'S', msgId: 'second' });
+	assert.deepEqual(await db.run('lock', { vin: 'SECONDVIN', vehicleIndex: 0 }), [
+		[{ json: { message: 'Lock request accepted' } }],
+	]);
+	discover();
+	nock(api)
+		.matchHeader('authorization', 'Bearer vehicle-1')
+		.matchHeader('ccuccs2protocolsupport', '0')
+		.post(`${listPath}/v1/control/door`, { action: 'close', deviceId: 'vehicle-device' })
+		.reply(200, { resCode: '0000', msgId: 'first' });
+	assert.deepEqual(await db.run('lock', { vin: 'TESTVIN', vehicleIndex: 1 }), [
+		[{ json: { message: 'Lock request accepted' } }],
+	]);
+	assert.equal(db.encrypted, saved);
+});
+
+test('only wakes the car on explicit EU refresh and preserves a sparse legacy response', async () => {
+	const db = await connected();
+	const option = nodeType.description.properties.find((p) => p.name === 'refresh');
+	assert.equal(option.default, false);
+	assert.deepEqual(option.displayOptions.show.operation, ['getStatus']);
+	list(1, 200, [{ ...vehicle, ccuCCS2ProtocolSupport: 0 }]);
+	profile(1, 0);
+	nock(api)
+		.get(`${listPath}/v1/status`)
+		.reply(200, { resMsg: { evStatus: { batteryStatus: 50 } } });
+	const result = await db.run('getStatus', { refresh: true });
+	assert.equal(result[0][0].json.engine.batteryChargeHV, 50);
+	assert.equal(result[0][0].json.chassis.locked, null);
+	list(1, 200, [{ ...vehicle, ccuCCS2ProtocolSupport: 1 }]);
+	profile(1, 1);
+	nock(api).get(`${listPath}/v1/ccs2/carstatus`).reply(403, { message: 'private diagnostics' });
+	await assert.rejects(db.run('getStatus', { refresh: true }), /EuropeVehicle.status failed \(HTTP 403\)/);
+});
+
+test('reports unavailable EU coordinates instead of an empty speed object', async () => {
+	const db = await connected();
+	for (const resMsg of [{}, { coord: { lat: 99, lon: 20 } }, { gpsDetail: { coord: { lat: 1 } } }]) {
+		list(1);
+		profile(1);
+		nock(api).get(`${listPath}/v1/location`).reply(200, { resMsg });
+		assert.deepEqual(await db.run('getLocation'), [[{ json: { message: 'No location returned' } }]]);
+	}
 });
 
 test('reads cached EU mileage once with the reported protocol and no PIN', async () => {
@@ -516,7 +724,7 @@ test('rejects failed service results for discovery and location', async () => {
 	list(1);
 	profile(1);
 	nock(api)
-		.get('/api/v2/spa/vehicles/v1/location')
+		.get(`${listPath}/v1/location`)
 		.reply(200, { retCode: 'F', resMsg: 'secret diagnostics' });
 	await assert.rejects(db.run('getLocation'), /EuropeVehicle.location failed\.$/);
 	assert.equal(db.encrypted, saved);
